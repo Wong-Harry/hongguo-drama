@@ -9,6 +9,7 @@ const { search: searchHongguo } = require('./search.cjs');
 const { DOWNLOAD_QUALITY_OPTIONS } = require('../src/native/download-quality');
 const { recoverFiles } = require('./recover-files.cjs');
 const { createTaskLog } = require('./task-log.cjs');
+const { createAuth } = require('./auth.cjs');
 const PUBLIC = path.join(__dirname, 'public');
 
 function makeTask(fields) {
@@ -26,11 +27,27 @@ async function body(request) {
   for await (const chunk of request) { bytes += chunk.length; if (bytes > 65536) throw fail('请求过大', 413); chunks.push(chunk); }
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw fail('JSON 格式无效'); }
 }
-function createApp({ token, dataRoot, downloadRoot, media = defaultMedia, search = searchHongguo, autoStart = true }) {
-  if (typeof token !== 'string' || token.length < 32 || token.length > 256 || /\s/.test(token)) throw fail('必须配置 32 至 256 字符的 HONGGUO_TOKEN，不得含空白');
-  const digest = crypto.createHash('sha256').update(`Bearer ${token}`).digest();
+function loadSessionSecret(dataRoot) {
+  try {
+    const file = path.join(dataRoot, '.session-secret');
+    if (fs.existsSync(file)) {
+      const stat = fs.lstatSync(file);
+      if (stat.isFile() && !stat.isSymbolicLink() && stat.size >= 32 && stat.size <= 256) {
+        const value = fs.readFileSync(file, 'utf8').trim();
+        if (value.length >= 32) return value;
+      }
+    }
+    const created = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(file, `${created}\n`, { flag: 'wx', mode: 0o600 });
+    return created;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
+function createApp({ username, password, dataRoot, downloadRoot, media = defaultMedia, search = searchHongguo, autoStart = true }) {
+  createAuth(username, password);
   const store = new Storage(dataRoot, downloadRoot);
-  const authorized = request => crypto.timingSafeEqual(digest, crypto.createHash('sha256').update(String(request.headers.authorization || '')).digest());
+  const authorized = createAuth(username, password, { sessionSecret: loadSessionSecret(store.dataRoot) });
   let active, stopped = false, reading = 0, shuttingDown, nextDownloadAt = 0, downloadTimer;
   const controllerById = new Map();
   let recovery = { running: false, id: null };
@@ -116,13 +133,26 @@ function createApp({ token, dataRoot, downloadRoot, media = defaultMedia, search
         const file = files[url.pathname]; if (!file || !fs.existsSync(path.join(PUBLIC, file[0]))) throw fail('页面不存在', 404);
         response.setHeader('Content-Type', file[1]); return response.end(request.method === 'HEAD' ? undefined : fs.readFileSync(path.join(PUBLIC, file[0])));
       }
-      if (!authorized(request)) throw fail('访问令牌无效', 401);
-      if (stopped) throw fail('服务正在停止或持久化失败，请检查存储后重启', 503);
       if (request.headers.origin) {
         let origin; try { origin = new URL(request.headers.origin); } catch { throw fail('来源无效', 403); }
         if (origin.host !== request.headers.host || !['http:', 'https:'].includes(origin.protocol)) throw fail('只允许同源请求', 403);
       }
       const route = url.pathname;
+      if (request.method === 'POST' && route === '/api/login') {
+        const payload = await body(request);
+        assertFields(payload, ['username', 'password']);
+        const token = authorized.login(request, payload.username, payload.password);
+        if (!token) throw fail('账号或密码不正确', 401);
+        response.setHeader('Set-Cookie', authorized.cookieHeader(token, request));
+        return send(200, { success: true });
+      }
+      if (request.method === 'POST' && route === '/api/logout') {
+        authorized.logout(request);
+        response.setHeader('Set-Cookie', authorized.cookieHeader('', request, 0));
+        return send(200, { success: true });
+      }
+      if (!authorized(request)) throw fail('账号或密码不正确', 401);
+      if (stopped) throw fail('服务正在停止或持久化失败，请检查存储后重启', 503);
       if (request.method === 'GET' && route === '/api/status') return send(200, { success: true, version: require('../package.json').version, downloadRoot: '/downloads', concurrency: 1, mergeCompatibleDefault: defaultCompatible });
       if (request.method === 'GET' && route === '/api/tasks') {
         store.checkRoot();
@@ -456,7 +486,7 @@ function createApp({ token, dataRoot, downloadRoot, media = defaultMedia, search
 }
 if (require.main === module) {
   try {
-    const app = createApp({ token: process.env.HONGGUO_TOKEN, dataRoot: process.env.DATA_DIR || '/data', downloadRoot: process.env.DOWNLOAD_DIR || '/downloads' });
+    const app = createApp({ username: process.env.HONGGUO_USER, password: process.env.HONGGUO_PASSWORD, dataRoot: process.env.DATA_DIR || '/data', downloadRoot: process.env.DOWNLOAD_DIR || '/downloads' });
     const port = Number(process.env.PORT || 3000);
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw fail('端口无效');
     app.server.listen(port, process.env.HOST || '0.0.0.0', () => console.log(`Hongguo Web listening on port ${port}`));

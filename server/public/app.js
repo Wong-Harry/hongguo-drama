@@ -1,7 +1,7 @@
 'use strict';
 
 const $ = (id) => document.getElementById(id);
-const state = { token: '', session: 0, page: 1, query: '', series: null, tasks: [], taskFilter: 'all', mergeCompatibleDefault: false, mergeDraft: null, selected: new Set(), merging: new Set(), timer: null, refreshing: false, downloading: false, mergePending: false, retryingFailures: false, queuePaused: false, detailRequest: 0, searchRequest: 0 };
+const state = { connected: false, session: 0, page: 1, query: '', series: null, tasks: [], taskFilter: 'all', mergeCompatibleDefault: false, mergeDraft: null, selected: new Set(), merging: new Set(), timer: null, refreshing: false, downloading: false, mergePending: false, retryingFailures: false, queuePaused: false, detailRequest: 0, searchRequest: 0 };
 const pending = new Set();
 const statusNames = { queued: '等待中', running: '进行中', paused: '已暂停', completed: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' };
 
@@ -22,7 +22,7 @@ function notice(message, error = false) {
   $('notice').hidden = !message;
 }
 
-async function api(path, body) {
+async function api(path, body, { silentAuth = false } = {}) {
   const session = state.session;
   const controller = new AbortController();
   pending.add(controller);
@@ -30,17 +30,17 @@ async function api(path, body) {
   try {
     const response = await fetch(`/api${path}`, {
       method: body === undefined ? 'GET' : 'POST',
-      headers: { Authorization: `Bearer ${state.token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal,
       cache: 'no-store',
-      credentials: 'omit',
+      credentials: 'same-origin',
       redirect: 'error',
     });
     if (session !== state.session) throw new Error('连接已断开');
-    if (response.status === 401 || response.status === 403) {
-      disconnect('访问令牌无效或已变更，请重新输入。');
-      throw new Error('访问令牌无效或已变更，请重新输入。');
+    if (response.status === 401) {
+      if (!silentAuth) disconnect(path === '/login' ? '账号或密码不正确，请重新输入。' : '登录状态已失效，请重新登录。');
+      throw new Error(path === '/login' ? '账号或密码不正确，请重新输入。' : '登录状态已失效，请重新登录。');
     }
     const data = await response.json().catch(() => { throw new Error(`服务响应异常（HTTP ${response.status}），请检查 NAS 服务。`); });
     if (session !== state.session) throw new Error('连接已断开');
@@ -58,7 +58,7 @@ async function api(path, body) {
 
 function disconnect(message = '') {
   state.session += 1;
-  state.token = '';
+  state.connected = false;
   clearTimeout(state.timer);
   for (const controller of pending) controller.abort();
   pending.clear();
@@ -76,7 +76,7 @@ function disconnect(message = '') {
   state.searchRequest += 1;
   $('app').hidden = true;
   $('login').hidden = false;
-  $('token').value = '';
+  $('password').value = '';
   $('login-error').textContent = message;
   $('login-error').hidden = !message;
   $('results').replaceChildren();
@@ -92,7 +92,7 @@ function disconnect(message = '') {
   $('search-button').disabled = false;
   $('search-button').textContent = '搜索';
   $('page-label').textContent = '';
-  $('token').focus();
+  $('username').focus();
 }
 
 function currentHashView() {
@@ -104,42 +104,52 @@ function showView(view, { updateHash = true } = {}) {
   for (const name of ['search', 'tasks', 'api']) $('view-' + name).hidden = name !== view;
   for (const button of document.querySelectorAll('[data-view]')) button.setAttribute('aria-pressed', String(button.dataset.view === view));
   if (updateHash && window.location.hash !== `#${view}`) window.history.replaceState(null, '', `#${view}`);
-  if (view === 'tasks' && state.token) refreshTasks();
+  if (view === 'tasks' && state.connected) refreshTasks();
+}
+
+function enterApp(data, { focusSearch = false } = {}) {
+  state.connected = true;
+  $('version').textContent = (data.version || '').replace(/^(\d+\.\d+)\.0$/, '$1');
+  $('download-root').textContent = `容器下载目录：${data.downloadRoot || '/downloads'}`;
+  state.mergeCompatibleDefault = data.mergeCompatibleDefault === true;
+  $('connection-status').textContent = '已连接';
+  $('login').hidden = true;
+  $('app').hidden = false;
+  notice('');
+  const view = currentHashView();
+  showView(view, { updateHash: true });
+  if (focusSearch && view === 'search') $('query').focus();
+  refreshTasks();
 }
 
 $('login-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   if ($('login-button').disabled) return;
-  state.token = $('token').value.trim();
-  $('token').value = '';
-  if (!state.token) return;
+  const username = $('username').value, password = $('password').value;
+  $('password').value = '';
+  if (!username || !password) return;
   state.session += 1;
   const session = state.session;
   $('login-button').disabled = true;
-  $('login-button').textContent = '正在连接…';
+  $('login-button').textContent = '正在登录…';
   $('login-error').hidden = true;
   try {
+    await api('/login', { username, password });
+    if (session !== state.session) return;
     const data = await api('/status');
     if (session !== state.session) return;
-    $('version').textContent = (data.version || '').replace(/^(\d+\.\d+)\.0$/, '$1');
-    $('download-root').textContent = `容器下载目录：${data.downloadRoot || '/downloads'}`;
-    state.mergeCompatibleDefault = data.mergeCompatibleDefault === true;
-    $('connection-status').textContent = '已连接';
-    $('login').hidden = true;
-    $('app').hidden = false;
-    notice('');
-    const view = currentHashView();
-    showView(view, { updateHash: true });
-    if (view === 'search') $('query').focus();
-    refreshTasks();
+    enterApp(data, { focusSearch: true });
   } catch (error) {
     if (session === state.session) disconnect(safeMessage(error));
   } finally {
     $('login-button').disabled = false;
-    $('login-button').textContent = '连接 NAS';
+    $('login-button').textContent = '登录 NAS';
   }
 });
-$('logout').addEventListener('click', () => disconnect());
+$('logout').addEventListener('click', async () => {
+  try { await fetch('/api/logout', { method: 'POST', credentials: 'same-origin', cache: 'no-store' }); } catch {}
+  disconnect('');
+});
 for (const button of document.querySelectorAll('[data-view]')) button.addEventListener('click', () => showView(button.dataset.view));
 document.querySelector('.brand').addEventListener('click', (event) => { event.preventDefault(); showView('search'); });
 
@@ -509,7 +519,7 @@ function renderTasks() {
 }
 
 async function refreshTasks() {
-  if (!state.token || state.refreshing) return;
+  if (!state.connected || state.refreshing) return;
   state.refreshing = true;
   clearTimeout(state.timer);
   const session = state.session;
@@ -540,7 +550,7 @@ async function refreshTasks() {
   } finally {
     if (session === state.session) {
       state.refreshing = false;
-      if (state.token) state.timer = setTimeout(refreshTasks, 4000);
+      if (state.connected) state.timer = setTimeout(refreshTasks, 4000);
     }
   }
 }
@@ -832,7 +842,13 @@ $('merge-form').addEventListener('submit', async (event) => {
 });
 
 $('api-origin').textContent = window.location.origin;
-$('api-example').textContent = `# 请先设置环境变量 HONGGUO_TOKEN\ncurl -H "Authorization: Bearer $HONGGUO_TOKEN" '${window.location.origin}/api/status'`;
-window.addEventListener('hashchange', () => { if (state.token) showView(currentHashView(), { updateHash: false }); });
-window.addEventListener('pagehide', () => { state.token = ''; for (const controller of pending) controller.abort(); clearTimeout(state.timer); });
-window.addEventListener('pageshow', (event) => { if (event.persisted) disconnect(); });
+$('api-example').textContent = `# 使用 HTTPS，妥善保管账号和密码\ncurl --user "$HONGGUO_USER:$HONGGUO_PASSWORD" '${window.location.origin}/api/status'`;
+window.addEventListener('hashchange', () => { if (state.connected) showView(currentHashView(), { updateHash: false }); });
+(async () => {
+  try {
+    const data = await api('/status', undefined, { silentAuth: true });
+    enterApp(data);
+  } catch {
+    disconnect('');
+  }
+})();

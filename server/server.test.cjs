@@ -8,26 +8,27 @@ const { once } = require('node:events');
 const { createApp, makeTask } = require('./index.cjs');
 const { Storage } = require('./storage.cjs');
 const { mediaGuard } = require('./media.cjs');
-const TOKEN = 'test-only-'.repeat(6);
-const AUTH = `Bearer ${TOKEN}`;
+const USER = '测试用户', PASSWORD = 'testpass1';
+const AUTH = `Basic ${Buffer.from(`${USER}:${PASSWORD}`).toString('base64')}`;
 const detail = { series_id: '123', series_title: '安全/剧名', total: 2, episodes: [{ vid: '456', vid_index: 1, title: '第一集' }, { vid: '789', vid_index: 2, title: '第二集' }] };
 async function setup(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hongguo-server-test-'));
-  const app = createApp({ token: TOKEN, dataRoot: path.join(root, 'data'), downloadRoot: path.join(root, 'downloads'), autoStart: false, media: { series: async () => detail }, ...options });
+  const app = createApp({ username: USER, password: PASSWORD, dataRoot: path.join(root, 'data'), downloadRoot: path.join(root, 'downloads'), autoStart: false, media: { series: async () => detail }, ...options });
   app.server.listen(0, '127.0.0.1'); await once(app.server, 'listening');
   const base = `http://127.0.0.1:${app.server.address().port}`;
   const api = async (route, payload, headers = {}) => {
-    const response = await fetch(base + route, { method: payload === undefined ? 'GET' : 'POST', headers: { Authorization: `Bearer ${TOKEN}`, ...(payload !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers }, ...(payload === undefined ? {} : { body: JSON.stringify(payload) }) });
+    const response = await fetch(base + route, { method: payload === undefined ? 'GET' : 'POST', headers: { Authorization: AUTH, ...(payload !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers }, ...(payload === undefined ? {} : { body: JSON.stringify(payload) }) });
     return { status: response.status, body: await response.json() };
   };
   t.after(async () => { await app.close(); fs.rmSync(root, { recursive: true, force: true }); });
   return { app, root, api, base };
 }
-test('requires a strong token and rejects unauthorized/cross-origin writes', async t => {
-  assert.throws(() => createApp({ token: 'short' }), /HONGGUO_TOKEN/);
+test('requires valid username and password for APIs and rejects cross-origin writes', async t => {
   const { api } = await setup(t);
+  assert.throws(() => createApp({ username: 'x', password: '' }), /HONGGUO_PASSWORD/);
+  assert.throws(() => createApp({ username: 'bad:name', password: 'x' }), /HONGGUO_USER/);
   assert.equal((await api('/api/tasks', undefined, { Authorization: '' })).status, 401);
-  assert.equal((await api('/api/status', undefined, { Authorization: 'Bearer wrong' })).status, 401);
+  assert.equal((await api('/api/status', undefined, { Authorization: 'Basic incorrect' })).status, 401);
   assert.equal((await api('/api/downloads', {}, { Authorization: '' })).status, 401);
   assert.equal((await api('/api/files/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', undefined, { Authorization: '' })).status, 401);
   assert.equal((await api('/api/tasks')).status, 200);
@@ -553,4 +554,20 @@ test('batch delete removes records and NAS files safely while skipping merge-ref
   assert.equal(purged.status, 200);
   assert.equal(purged.body.count, 2);
   assert.equal(fs.existsSync(app.store.output(items[0])), true);
+});
+test('cookie login persists across requests and logout invalidates the cookie', async t => {
+  const { base } = await setup(t);
+  const bad = await fetch(base + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: USER, password: 'wrong' }) });
+  assert.equal(bad.status, 401);
+  const ok = await fetch(base + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: USER, password: PASSWORD }) });
+  assert.equal(ok.status, 200);
+  const setCookie = ok.headers.get('set-cookie') || '';
+  assert.match(setCookie, /hongguo_session=[^;]+; HttpOnly; SameSite=Strict/);
+  const cookie = setCookie.split(';')[0];
+  const status = await fetch(base + '/api/status', { headers: { Cookie: cookie } });
+  assert.equal(status.status, 200);
+  const out = await fetch(base + '/api/logout', { method: 'POST', headers: { Cookie: cookie } });
+  assert.equal(out.status, 200);
+  const after = await fetch(base + '/api/status', { headers: { Cookie: cookie } });
+  assert.equal(after.status, 401);
 });

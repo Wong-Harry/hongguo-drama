@@ -10,15 +10,17 @@
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <section id="login" class="login-shell" aria-labelledby="login-title">
+  <section id="login" class="login-shell" aria-labelledby="login-title" hidden>
     <form id="login-form" class="login-form">
       <span class="brand-mark" aria-hidden="true">红果</span>
       <h1 id="login-title">把短剧存进 NAS</h1>
       <p>搜索剧集、批量下载，再将已完成的分集合并。</p>
-      <label for="token">访问令牌</label>
-      <input id="token" type="password" required autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="输入部署时设置的访问令牌">
-      <p class="hint">由 NAS 管理员设置，无默认密码。令牌仅保留在当前页面内存，刷新后需重新输入。</p>
-      <button id="login-button" class="primary" type="submit">连接 NAS</button>
+      <label for="username">账号</label>
+      <input id="username" type="text" required maxlength="128" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="输入部署时设置的账号">
+      <label for="password">密码</label>
+      <input id="password" type="password" required maxlength="256" autocomplete="current-password" placeholder="输入密码">
+      <p class="hint">登录状态默认保持 7 天，刷新页面无需重新登录；可随时点击右上角“退出登录”。</p>
+      <button id="login-button" class="primary" type="submit">登录 NAS</button>
       <p id="login-error" class="error" role="alert" hidden></p>
     </form>
   </section>
@@ -26,7 +28,7 @@
   <div id="app" hidden>
     <header class="app-header">
       <a class="brand" href="#search"><span class="brand-mark" aria-hidden="true">红果</span><span>红果短剧<small>NAS 下载</small></span></a>
-      <div class="connection"><span id="connection-status">已连接</span><button id="logout" class="quiet" type="button">断开连接</button></div>
+      <div class="connection"><span id="connection-status">已连接</span><button id="logout" class="quiet" type="button">退出登录</button></div>
     </header>
     <nav class="navigation" aria-label="主导航">
       <button type="button" data-view="search" aria-pressed="true">搜索剧集</button>
@@ -137,8 +139,8 @@
         <h1 id="api-title">API 使用</h1>
         <p>让脚本与 NAS 自动化调用相同功能。</p>
         <h2>连接</h2>
-        <p>服务地址：<code id="api-origin"></code>。所有接口都需要 <code>Authorization: Bearer &lt;HONGGUO_TOKEN&gt;</code>；JSON 请求添加 <code>Content-Type: application/json</code>。</p>
-        <p>访问令牌具有管理任务和读取文件权限，仅限可信网络使用，不要放进分享链接或日志。</p>
+        <p>服务地址：<code id="api-origin"></code>。接口使用 HTTP Basic 账号密码认证；JSON 请求添加 <code>Content-Type: application/json</code>。</p>
+        <p>账号密码可管理任务和视频，使用 HTTPS 并妥善保管密码。</p>
         <pre><code id="api-example"></code></pre>
         <h2>接口速查</h2>
         <div class="table-scroll"><table><thead><tr><th>方法与路径</th><th>用途 / 请求正文</th></tr></thead><tbody>
