@@ -15,6 +15,15 @@ const { throwIfAborted } = require('../src/native/request-signal');
 const { localMediaEnv } = require('../src/native/child-env');
 const MAX_BYTES = 1024 * 1024 * 1024;
 const tools = { ffmpeg: process.env.FFMPEG_PATH || '/usr/local/bin/ffmpeg', ffprobe: process.env.FFPROBE_PATH || '/usr/local/bin/ffprobe', librempeg: process.env.LIBREMPEG_PATH || '/usr/local/bin/librempeg' };
+const mergeFfmpeg = process.env.MERGE_FFMPEG_PATH || (fs.existsSync('/usr/bin/ffmpeg') ? '/usr/bin/ffmpeg' : tools.ffmpeg);
+function defaultMergeCompatible() {
+  return /^(?:1|true|yes|on)$/i.test(String(process.env.HONGGUO_MERGE_COMPATIBLE || '').trim());
+}
+function mergeEncoder() {
+  if (process.env.HONGGUO_GPU === 'off' || mergeFfmpeg === tools.ffmpeg) return 'libx264';
+  try { fs.accessSync(process.env.HONGGUO_VAAPI_DEVICE || '/dev/dri/renderD128', fs.constants.R_OK | fs.constants.W_OK); return 'h264_vaapi'; }
+  catch { return 'libx264'; }
+}
 function run(executable, args, signal, timeout = 60000) {
   return new Promise((resolve, reject) => execFile(executable, args, { signal, timeout, maxBuffer: 4 * 1024 * 1024, env: localMediaEnv() }, (error, stdout, stderr) => {
     if (error) reject(fail(signal?.aborted ? '任务已取消' : `媒体工具执行失败（${typeof error.code === 'number' ? error.code : error.code || '未知'}）`));
@@ -94,28 +103,60 @@ async function download(task, store, signal, update) {
     publishMergedOutput(output, destination);
   } finally { fs.rmSync(work, { recursive: true, force: true }); }
 }
+async function probeForMerge(file, quality, signal) {
+  const info = await probe(tools.ffprobe, file, null, signal);
+  if (!info || ![info.duration, info.w, info.h].every(value => Number.isFinite(value) && value > 0)) throw fail('视频缺少有效时长或尺寸');
+  if (!meetsDownloadQuality({ width: info.w, height: info.h }, quality)) throw fail(`实际视频不满足 ${quality}，未自动降级`);
+  return info;
+}
 async function merge(task, store, signal, update) {
   const inputs = task.taskIds.map(id => store.get(id)).sort((a, b) => a.episodeIndex - b.episodeIndex);
   const ordered = inputs.map(input => {
     if (input.type !== 'download' || input.status !== 'completed' || input.seriesId !== task.seriesId) throw fail('只能合并同剧已完成的下载');
     return { path: store.output(input), vid_index: input.episodeIndex };
   });
-  const infos = [];
-  for (let i = 0; i < ordered.length; i++) infos.push(await verify(ordered[i].path, inputs[i].quality, signal));
+  const infos = new Array(ordered.length);
+  let nextCheck = 0, checkedCount = 0;
+  const checkConcurrency = Math.min(4, ordered.length);
+  await Promise.all(Array.from({ length: checkConcurrency }, async () => {
+    while (nextCheck < ordered.length) {
+      signal.throwIfAborted();
+      const index = nextCheck++;
+      infos[index] = await probeForMerge(ordered[index].path, inputs[index].quality, signal);
+      checkedCount++;
+      if (checkedCount % 10 === 0 || checkedCount === ordered.length) {
+        update(Math.floor(checkedCount / ordered.length * 5), { mergeStage: `检查分集 ${checkedCount}/${ordered.length}` });
+      }
+    }
+  }));
   const duration = infos.reduce((sum, info) => sum + info.duration, 0);
   const output = store.output(task);
   if (fs.existsSync(output)) { await verify(output, 'auto', signal, duration); return; }
   const staging = fs.mkdtempSync(path.join(store.directory(task), '.download-'));
-  const job = { ...task, output: path.join(staging, 'merged.mp4'), startTime: Date.now(), totalBytes: ordered.reduce((sum, item) => sum + fs.statSync(item.path).size, 0) };
+  const job = { ...task, progress: 0, output: path.join(staging, 'merged.mp4'), startTime: Date.now(), totalBytes: ordered.reduce((sum, item) => sum + fs.statSync(item.path).size, 0) };
   const abort = () => { job.cancelled = true; stopMergeChildren(job); };
   signal.addEventListener('abort', abort, { once: true });
+  const compatible = typeof task.compatible === 'boolean' ? task.compatible : defaultMergeCompatible();
   try {
     signal.throwIfAborted();
-    await runMerge({ task: job, ordered, outDir: store.directory(task), ffmpegPath: tools.ffmpeg, ffprobePath: tools.ffprobe, precheckedInfos: infos,
-      probe, pickEncoder: async () => 'libx264', compatible: true, update: () => update(Math.min(98, job.progress || 0)) });
+    let mergeProgress = 5;
+    await runMerge({ task: job, ordered, outDir: store.directory(task), ffmpegPath: mergeFfmpeg, ffprobePath: tools.ffprobe, precheckedInfos: infos,
+      probe, pickEncoder: async () => mergeEncoder(), compatible, update: () => {
+        mergeProgress = Math.max(mergeProgress, 5 + Math.floor(Math.min(98, job.progress || 0) * 0.93));
+        update(mergeProgress, {
+          mergeMethod: job.method || '',
+          mergeEncoder: job.encoder || '',
+          mergeDecoder: job.decoder || '',
+          mergeStage: job.stageText || '',
+          mergeWarning: job.codecWarning || '',
+          mergeSpeed: Number.isFinite(job.speed) && job.speed > 0 ? Number(job.speed.toFixed(2)) : 0,
+          mergeEtaSeconds: Number.isFinite(job.etaSeconds) && job.etaSeconds >= 0 ? Math.round(job.etaSeconds) : null,
+        });
+      } });
+    update(98, { mergeMethod: job.method || '', mergeEncoder: job.encoder || '', mergeDecoder: job.decoder || '', mergeStage: '检查合并结果', mergeWarning: job.codecWarning || '', mergeSpeed: 0, mergeEtaSeconds: null });
     await verify(job.output, 'auto', signal, duration);
     signal.throwIfAborted(); store.output(task);
     publishMergedOutput(job.output, output);
   } finally { signal.removeEventListener('abort', abort); fs.rmSync(staging, { recursive: true, force: true }); }
 }
-module.exports = { series, download, merge, verify, mediaGuard, tools };
+module.exports = { series, download, merge, verify, mediaGuard, tools, defaultMergeCompatible };

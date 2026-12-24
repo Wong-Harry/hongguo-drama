@@ -8,6 +8,7 @@ const defaultMedia = require('./media.cjs');
 const { search: searchHongguo } = require('./search.cjs');
 const { DOWNLOAD_QUALITY_OPTIONS } = require('../src/native/download-quality');
 const { recoverFiles } = require('./recover-files.cjs');
+const { createTaskLog } = require('./task-log.cjs');
 const PUBLIC = path.join(__dirname, 'public');
 
 function makeTask(fields) {
@@ -72,8 +73,11 @@ function createApp({ token, dataRoot, downloadRoot, media = defaultMedia, search
     const controller = new AbortController();
     controllerById.set(task.id, controller);
     try { store.update(task, { status: 'running', error: '', progress: 0 }); } catch { stopped = true; return; }
+    const taskLog = createTaskLog(task);
+    taskLog.start();
     let lastUpdate = 0, storageFailed = false;
     const update = (progress, details = {}) => {
+      if (task.status === 'running' && !storageFailed) taskLog.progress(progress, details);
       if (task.status !== 'running' || Date.now() - lastUpdate < 1000 || storageFailed) return;
       lastUpdate = Date.now();
       try { store.update(task, { progress, ...details }); } catch { storageFailed = true; stopped = true; controller.abort(); }
@@ -81,14 +85,17 @@ function createApp({ token, dataRoot, downloadRoot, media = defaultMedia, search
     active = (async () => {
       try {
         await media[task.type](task, store, controller.signal, update);
-        if (task.status === 'running' && !storageFailed) store.complete(task);
+        if (task.status === 'running' && !storageFailed) { store.complete(task); taskLog.complete(); }
       } catch (error) {
         if (task.status === 'running' && !storageFailed) {
           store.update(task, { status: 'failed', error: safeError(error) });
+          taskLog.failed(error);
           if (error.code === 'MOUNT_CHANGED') store.interruptQueued('下载挂载已变化，已暂停剩余任务；请恢复原挂载后手动重试');
           else if (pausesDownloads(error)) store.interruptQueued('来源拒绝请求，已暂停队列；请稍后手动重试');
         }
       } finally {
+        if (storageFailed) taskLog.failed(new Error('任务状态保存失败，请检查数据目录'));
+        else if (['paused', 'cancelled', 'interrupted'].includes(task.status)) taskLog.stopped(task.status);
         if (task.type === 'download') nextDownloadAt = Date.now() + 1000;
         controllerById.delete(task.id); active = null; if (!stopped) setImmediate(drain);
       }
